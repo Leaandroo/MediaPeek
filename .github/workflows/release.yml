@@ -1,0 +1,201 @@
+name: Build & Release MediaPeek
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versión semántica a compilar (opcional, ej. 0.1.0; vacío = versión de Cargo.toml)'
+        required: false
+        default: ''
+      create_release:
+        description: 'Publicar GitHub Release automáticamente'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Compilar x64 (.zip + .msi)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Resolver versión y sincronizar Cargo.toml
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoPath = Join-Path $PWD "Cargo.toml"
+          $cargoText = [System.IO.File]::ReadAllText($cargoPath, (New-Object System.Text.UTF8Encoding($false)))
+          $cargoMatch = [regex]::Match($cargoText, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $cargoMatch.Success) {
+            throw "No se encontró el campo version en Cargo.toml"
+          }
+          $cargoVersion = $cargoMatch.Groups[1].Value.Trim()
+
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
+            $rawTag = "${{ github.ref_name }}"
+            $version = $rawTag -replace '^[vV]', ''
+            $tag = $rawTag
+            $shouldRelease = "true"
+          } elseif ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $inputVer = ("${{ inputs.version }}").Trim()
+            $version = if ([string]::IsNullOrWhiteSpace($inputVer)) { $cargoVersion } else { $inputVer -replace '^[vV]', '' }
+            $tag = "v$version"
+            $shouldRelease = if ("${{ inputs.create_release }}" -eq "true") { "true" } else { "false" }
+          } else {
+            $version = $cargoVersion
+            $tag = "v$version"
+            $shouldRelease = "false"
+          }
+
+          if ($version -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+            throw "Versión inválida '$version'. Usa formato semántico X.Y.Z (por ejemplo 0.1.0)."
+          }
+
+          if ($version -ne $cargoVersion) {
+            $updatedCargo = [regex]::Replace($cargoText, '(?m)^version\s*=\s*"[^"]+"', "version = `"$version`"", 1)
+            [System.IO.File]::WriteAllText($cargoPath, $updatedCargo, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "Cargo.toml actualizado: $cargoVersion -> $version"
+          }
+
+          Write-Host "Version: $version | Tag: $tag | Repo: ${{ github.repository }} | Release: $shouldRelease"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "should_release=$shouldRelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Configurar toolchain de Rust (stable MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Caché de Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ejecutar pruebas unitarias
+        shell: pwsh
+        run: cargo test --target x86_64-pc-windows-msvc
+
+      - name: Compilar MediaPeek (Release | x64)
+        shell: pwsh
+        env:
+          MEDIAPEEK_EXPORT_ICO: ${{ github.workspace }}\target\x86_64-pc-windows-msvc\release\MediaPeek.ico
+          MEDIAPEEK_GITHUB_REPO: ${{ github.repository }}
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release falló con código $LASTEXITCODE"
+          }
+
+      - name: Empaquetar ZIP portable e instalador MSI
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $exePath = (Resolve-Path "target\x86_64-pc-windows-msvc\release\MediaPeek.exe").Path
+          $icoCandidate = "target\x86_64-pc-windows-msvc\release\MediaPeek.ico"
+          if (-not (Test-Path -LiteralPath $icoCandidate)) {
+            $foundIco = Get-ChildItem -Path "target\x86_64-pc-windows-msvc\release\build" -Recurse -Filter "MediaPeek.ico" -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTimeUtc -Descending |
+              Select-Object -First 1
+            if (-not $foundIco) {
+              throw "No se encontró MediaPeek.ico generado por build.rs"
+            }
+            $icoCandidate = $foundIco.FullName
+          }
+          $icoPath = (Resolve-Path -LiteralPath $icoCandidate).Path
+          $repoUrl = "${{ github.server_url }}/${{ github.repository }}"
+          $distDir = Join-Path $PWD "dist"
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+
+          # Opción 1: ZIP portable con MediaPeek.exe
+          $zipName = "MediaPeek-$version-x64.zip"
+          $zipPath = Join-Path $distDir $zipName
+          $zipStage = Join-Path $env:RUNNER_TEMP "mediapeek-zip-stage"
+          if (Test-Path $zipStage) { Remove-Item $zipStage -Recurse -Force }
+          New-Item -ItemType Directory -Path $zipStage -Force | Out-Null
+          Copy-Item -LiteralPath $exePath -Destination (Join-Path $zipStage "MediaPeek.exe") -Force
+          Compress-Archive -Path (Join-Path $zipStage "MediaPeek.exe") -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          # Opción 2: Instalador Windows MSI nativo (sin WiX)
+          $msiName = "MediaPeek-$version-x64.msi"
+          $msiPath = Join-Path $distDir $msiName
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "installer\Build-Msi.ps1" `
+            -Version $version `
+            -ExePath $exePath `
+            -IconPath $icoPath `
+            -OutputPath $msiPath `
+            -RepoUrl $repoUrl
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build-Msi.ps1 falló con código $LASTEXITCODE"
+          }
+
+          # Checksums SHA-256
+          $sumLines = @(
+            $msiPath,
+            $zipPath
+          ) | ForEach-Object {
+            $h = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $(Split-Path -Leaf $_)"
+          }
+          $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllLines($sumsPath, $sumLines, (New-Object System.Text.UTF8Encoding($false)))
+
+          Get-ChildItem $distDir | Format-Table Name, Length -AutoSize
+          Get-Content $sumsPath
+
+      - name: Subir artefactos del workflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: MediaPeek-${{ steps.meta.outputs.version }}-x64
+          path: dist/*
+
+      - name: Publicar GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipFile = "dist/MediaPeek-$version-x64.zip"
+          $msiFile = "dist/MediaPeek-$version-x64.msi"
+          $sumsFile = "dist/SHA256SUMS.txt"
+
+          $bt = [char]96
+          $notes = @(
+            "## MediaPeek v$version (Windows x64)",
+            "",
+            "### Opciones de descarga",
+            "1. **Instalador Windows (${bt}MediaPeek-$version-x64.msi${bt})** — *Recomendado*: instala MediaPeek en ${bt}Archivos de programa\MediaPeek${bt}, crea accesos directos en el Menú Inicio (y opcionalmente en el Escritorio), integra Restart Manager y soporta actualizaciones sobre versiones anteriores.",
+            "2. **Versión Portable (${bt}MediaPeek-$version-x64.zip${bt})**: descomprimí y ejecutá ${bt}MediaPeek.exe${bt} directamente sin instalar.",
+            "",
+            "> **Nota:** Los binarios no están firmados con certificado comercial, por lo que Windows SmartScreen puede mostrar una advertencia la primera vez (*Más información → Ejecutar de todas formas*)."
+          ) -join "`n"
+
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          [System.IO.File]::WriteAllText($notesPath, $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $msiFile $zipFile $sumsFile --clobber
+            gh release edit $tag --title "MediaPeek v$version" --notes-file $notesPath
+          } else {
+            gh release create $tag $msiFile $zipFile $sumsFile `
+              --title "MediaPeek v$version" `
+              --notes-file $notesPath
+          }
