@@ -180,6 +180,10 @@ jobs:
           $notes = @(
             "## MediaPeek v$version (Windows x64)",
             "",
+            "### Cambios",
+            "- Fix sesion huerfana",
+            "- fix autoupdater",
+            "",
             "### Opciones de descarga",
             "1. **Instalador Windows (${bt}MediaPeek-$version-x64.msi${bt})** — *Recomendado*: instala MediaPeek en ${bt}Archivos de programa\MediaPeek${bt}, crea accesos directos en el Menú Inicio (y opcionalmente en el Escritorio), integra Restart Manager y soporta actualizaciones sobre versiones anteriores.",
             "2. **Versión Portable (${bt}MediaPeek-$version-x64.zip${bt})**: descomprimí y ejecutá ${bt}MediaPeek.exe${bt} directamente sin instalar.",

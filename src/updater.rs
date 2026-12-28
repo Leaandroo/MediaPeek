@@ -57,7 +57,6 @@ const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(15);
 const PERIODIC_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 const INTERNET_SCHEME_HTTPS: i32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -929,7 +928,8 @@ fn build_apply_script(
                 "$pidToWait = {pid}\r\n",
                 "try {{ Wait-Process -Id $pidToWait -Timeout 20 -ErrorAction SilentlyContinue }} catch {{}}\r\n",
                 "$msiPath = '{asset}'\r\n",
-                "$p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msiPath, '/passive') -Wait -PassThru\r\n",
+                "$msiArgs = '/i \"' + $msiPath + '\" /passive'\r\n",
+                "$p = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru\r\n",
                 "if ($p -and ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010)) {{\r\n",
                 "    $installDir = (Get-ItemProperty -Path 'HKLM:\\Software\\MediaPeek' -Name 'InstallDir' -ErrorAction SilentlyContinue).InstallDir\r\n",
                 "    if ([string]::IsNullOrWhiteSpace($installDir)) {{ $installDir = Join-Path $env:ProgramFiles 'MediaPeek' }}\r\n",
@@ -1000,7 +1000,8 @@ fn launch_hidden_powershell(script_path: &Path) -> bool {
             "-File",
         ])
         .arg(script_path)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .current_dir(std::env::temp_dir())
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .is_ok()
 }
@@ -1900,5 +1901,19 @@ mod tests {
             hex,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn msi_apply_script_quotes_path_with_spaces() {
+        let script = build_apply_script(
+            true,
+            1234,
+            Path::new(r"C:\Users\My User\AppData\Local\Temp\MediaPeekUpdate_1\MediaPeek-0.1.1-x64.msi"),
+            Path::new(r"C:\Program Files\MediaPeek\MediaPeek.exe"),
+            Path::new(r"C:\Program Files\MediaPeek"),
+            Path::new(r"C:\Users\My User\AppData\Local\Temp\MediaPeekUpdate_1"),
+        );
+        assert!(script.contains("$msiArgs = '/i \"' + $msiPath + '\" /passive'"));
+        assert!(script.contains("-ArgumentList $msiArgs"));
     }
 }
