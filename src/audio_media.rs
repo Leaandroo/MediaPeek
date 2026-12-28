@@ -1201,31 +1201,27 @@ fn refresh_snapshot(ws: &mut WorkerState) -> AppSnapshot {
 
     if unmatched_active_wasapi.len() == 1 {
         let g_idx = unmatched_active_wasapi[0];
-        let playing_unmatched: Vec<usize> = unmatched_gsmtc_indices
+        let playing_unmatched_aumids: Vec<&str> = unmatched_gsmtc_indices
             .iter()
             .copied()
             .filter(|&idx| raw_gsmtc[idx].is_playing)
+            .map(|idx| raw_gsmtc[idx].aumid_lower.as_str())
             .collect();
-        let unique_unmatched_aumids: HashSet<&str> = unmatched_gsmtc_indices
-            .iter()
-            .map(|&idx| raw_gsmtc[idx].aumid_lower.as_str())
-            .collect();
-        let target_aumid: Option<String> = if playing_unmatched.len() == 1 {
-            Some(raw_gsmtc[playing_unmatched[0]].aumid_lower.clone())
-        } else if unique_unmatched_aumids.len() == 1 {
-            unique_unmatched_aumids.into_iter().next().map(str::to_string)
-        } else {
-            None
-        };
 
-        if let Some(owner_aumid) = target_aumid {
+        if let Some(owner_aumid) =
+            select_fallback_pairing_aumid(&playing_unmatched_aumids, &wasapi_groups[g_idx])
+        {
             let g_key = wasapi_groups[g_idx].group_key.clone();
             matched_wasapi_owners.insert(g_key.clone(), owner_aumid.clone());
-            if ws.aumid_wasapi_cache.len() > 64 && !ws.aumid_wasapi_cache.contains_key(&owner_aumid)
-            {
-                ws.aumid_wasapi_cache.clear();
+            // Only cache fallback pairings when the target group is actively emitting audio
+            if wasapi_groups[g_idx].peak > 0.001 {
+                if ws.aumid_wasapi_cache.len() > 64
+                    && !ws.aumid_wasapi_cache.contains_key(&owner_aumid)
+                {
+                    ws.aumid_wasapi_cache.clear();
+                }
+                ws.aumid_wasapi_cache.insert(owner_aumid.clone(), g_key);
             }
-            ws.aumid_wasapi_cache.insert(owner_aumid.clone(), g_key);
             for r in &mut raw_gsmtc {
                 if r.wasapi_idx.is_none() && r.aumid_lower == owner_aumid {
                     r.wasapi_idx = Some(g_idx);
@@ -2407,22 +2403,8 @@ fn is_generic_path_segment(seg: &str) -> bool {
     )
 }
 
-fn find_matching_wasapi_group(
-    aumid_lower: &str,
-    groups: &[WasapiGroup],
-    used_owners: &HashMap<String, String>,
-    cached_group_key: Option<&str>,
-) -> Option<usize> {
-    let aumid_stem = Path::new(aumid_lower)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(aumid_lower);
-    let aumid_tokens: Vec<&str> = aumid_lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.len() >= 3 && !is_generic_path_segment(t))
-        .collect();
-
-    let alias_stem = if aumid_lower.contains("spotify") {
+fn resolve_aumid_alias(aumid_lower: &str) -> Option<&'static str> {
+    if aumid_lower.contains("spotify") {
         Some("spotify")
     } else if aumid_lower.contains("msedge") || aumid_lower.contains("microsoftedge") {
         Some("msedge")
@@ -2463,7 +2445,73 @@ fn find_matching_wasapi_group(
         Some("foobar2000")
     } else {
         None
-    };
+    }
+}
+
+fn can_fallback_pair(aumid_lower: &str, group: &WasapiGroup) -> bool {
+    // Never steal a dedicated WASAPI-only media player (VLC, mpv, MPC-HC, etc.)
+    if is_known_media_player_stem(&group.stem) {
+        return false;
+    }
+
+    // Known app aliases must never bind to an unrelated process whose stem doesn't match
+    if let Some(alias) = resolve_aumid_alias(aumid_lower) {
+        if group.stem != alias && !group.stem.contains(alias) && !alias.contains(&group.stem) {
+            return false;
+        }
+    }
+
+    // A recognized browser AUMID (e.g. Helium, Chrome, Firefox) must never bind to a non-browser app (e.g. cs2.exe)
+    let aumid_is_browser = is_browser_session(aumid_lower, None, None);
+    let group_is_browser = is_browser_session("", Some(&group.exe_path), Some(&group.stem));
+    if aumid_is_browser && !group_is_browser {
+        return false;
+    }
+
+    // Never cross-pair two different known browser families (e.g. Helium vs Google Chrome)
+    if let (Some(af), Some(gf)) = (
+        browser_family_tag(aumid_lower),
+        browser_family_tag(&group.path_lower),
+    ) {
+        if af != gf {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn select_fallback_pairing_aumid(
+    unmatched_playing_aumids: &[&str],
+    group: &WasapiGroup,
+) -> Option<String> {
+    let unique: HashSet<&str> = unmatched_playing_aumids.iter().copied().collect();
+    if unique.len() != 1 {
+        return None;
+    }
+    let owner_aumid = *unique.iter().next()?;
+    if !can_fallback_pair(owner_aumid, group) {
+        return None;
+    }
+    Some(owner_aumid.to_string())
+}
+
+fn find_matching_wasapi_group(
+    aumid_lower: &str,
+    groups: &[WasapiGroup],
+    used_owners: &HashMap<String, String>,
+    cached_group_key: Option<&str>,
+) -> Option<usize> {
+    let aumid_stem = Path::new(aumid_lower)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(aumid_lower);
+    let aumid_tokens: Vec<&str> = aumid_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 3 && !is_generic_path_segment(t))
+        .collect();
+
+    let alias_stem = resolve_aumid_alias(aumid_lower);
 
     let mut best: Option<(usize, i32)> = None;
 
@@ -2476,9 +2524,10 @@ fn find_matching_wasapi_group(
         let path_lower = g.path_lower.as_str();
         let mut score = 0;
 
-        // 0. Persistent cached pairing from an earlier poll (keeps Chromium forks paired across pauses)
-        if cached_group_key == Some(g.group_key.as_str()) {
-            score = score.max(320);
+        // 0. Persistent cached pairing from an earlier poll (keeps opaque/hash-AUMID forks paired
+        // across pauses, while staying strictly below deterministic matches >= 150 so real matches always win)
+        if cached_group_key == Some(g.group_key.as_str()) && can_fallback_pair(aumid_lower, g) {
+            score = score.max(120);
         }
 
         // 1. Exact directory/segment match in full exe path (handles Chromium forks like Helium, Thorium, etc.!)
@@ -3877,6 +3926,99 @@ mod tests {
         // A DIFFERENT app AUMID cannot steal it
         let idx3 = find_matching_wasapi_group("chrome", &groups, &owners, None);
         assert_eq!(idx3, None);
+    }
+
+    #[test]
+    fn helium_never_splits_or_hijacks_unrelated_active_wasapi_app() {
+        let cs2_group = WasapiGroup {
+            group_key: r"c:\program files (x86)\steam\steamapps\common\counter-strike global offensive\game\bin\win64\cs2.exe"
+                .to_string(),
+            exe_path: r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe"
+                .to_string(),
+            path_lower: r"c:\program files (x86)\steam\steamapps\common\counter-strike global offensive\game\bin\win64\cs2.exe"
+                .to_string(),
+            stem: "cs2".to_string(),
+            display_name: String::new(),
+            pids: vec![16256],
+            session_ids_lower: Vec::new(),
+            volume: 1.0,
+            muted: false,
+            is_active: true,
+            peak: 0.08,
+        };
+        let helium_group = WasapiGroup {
+            group_key: r"c:\users\leandro\appdata\local\imput\helium\application\chrome.exe"
+                .to_string(),
+            exe_path: r"C:\Users\Leandro\AppData\Local\imput\Helium\Application\chrome.exe"
+                .to_string(),
+            path_lower: r"c:\users\leandro\appdata\local\imput\helium\application\chrome.exe"
+                .to_string(),
+            stem: "chrome".to_string(),
+            display_name: String::new(),
+            pids: vec![15172],
+            session_ids_lower: Vec::new(),
+            volume: 1.0,
+            muted: false,
+            is_active: true,
+            peak: 0.12,
+        };
+        let google_chrome_group = WasapiGroup {
+            group_key: r"c:\program files\google\chrome\application\chrome.exe".to_string(),
+            exe_path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
+            path_lower: r"c:\program files\google\chrome\application\chrome.exe".to_string(),
+            stem: "chrome".to_string(),
+            display_name: String::new(),
+            pids: vec![9999],
+            session_ids_lower: Vec::new(),
+            volume: 1.0,
+            muted: false,
+            is_active: true,
+            peak: 0.05,
+        };
+
+        let helium_aumid = "helium.n7x43mgj27uyzibkx56kcbeuom";
+
+        // 1. Paused GSMTC session (empty playing list) must never fallback-pair with cs2.exe
+        assert_eq!(select_fallback_pairing_aumid(&[], &cs2_group), None);
+
+        // 2. Even if Helium claims playing, browser AUMID must never fallback-pair with cs2.exe or Google Chrome
+        assert_eq!(
+            select_fallback_pairing_aumid(&[helium_aumid], &cs2_group),
+            None
+        );
+        assert_eq!(
+            select_fallback_pairing_aumid(&[helium_aumid], &google_chrome_group),
+            None
+        );
+
+        // 3. Even if cache was somehow poisoned with cs2.exe or Google Chrome, Helium's real group always wins
+        let groups = [cs2_group, helium_group];
+        let owners = HashMap::new();
+        assert_eq!(
+            find_matching_wasapi_group(
+                helium_aumid,
+                &groups,
+                &owners,
+                Some(groups[0].group_key.as_str()),
+            ),
+            Some(1)
+        );
+
+        // 4. Opaque hash-AUMID browser still fallback-pairs when playing and keeps its cached pairing across pauses
+        let opaque_aumid = "e7cf176e110c211b";
+        assert_eq!(
+            select_fallback_pairing_aumid(&[opaque_aumid], &groups[1]),
+            Some(opaque_aumid.to_string())
+        );
+        assert_eq!(
+            find_matching_wasapi_group(
+                opaque_aumid,
+                &groups,
+                &owners,
+                Some(groups[1].group_key.as_str()),
+            ),
+            Some(1)
+        );
     }
 
     #[test]
