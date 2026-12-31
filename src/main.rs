@@ -58,12 +58,30 @@ fn main() {
                 || a.eq_ignore_ascii_case("--background")
         }) || started_minimized_by_shell();
 
+        let dev_mode = std::env::args().any(|a| a.eq_ignore_ascii_case("--dev"))
+            || std::env::var("MEDIAPEEK_DEV")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+
+        let mutex_name = if dev_mode {
+            w!("Local\\MediaPeek_SingleInstance_Dev_v1")
+        } else {
+            w!("Local\\MediaPeek_SingleInstance_v1")
+        };
+        let window_class = if dev_mode {
+            ui::WINDOW_CLASS_NAME_DEV
+        } else {
+            ui::WINDOW_CLASS_NAME
+        };
+
         // Single-instance guard: if already running, bring the existing popup to view
         // (unless explicitly launched minimized, e.g. from Windows autostart).
-        let mutex = CreateMutexW(None, false, w!("Local\\MediaPeek_SingleInstance_v1"));
+        // Dev instances use a dedicated mutex & window class so they can run side-by-side
+        // with an installed release build.
+        let mutex = CreateMutexW(None, false, mutex_name);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if !start_minimized {
-                if let Ok(existing) = FindWindowW(ui::WINDOW_CLASS_NAME, None) {
+                if let Ok(existing) = FindWindowW(window_class, None) {
                     if !existing.is_invalid() {
                         let _ =
                             PostMessageW(existing, ui::WM_APP_SHOW_EXISTING, WPARAM(0), LPARAM(0));
@@ -77,7 +95,10 @@ fn main() {
         }
 
         // Ensure any existing "Iniciar con Windows" entry launches minimized to the tray
-        startup::upgrade_autostart_if_needed();
+        // (skip in --dev mode so debug runs never modify the installed autostart entry).
+        if !dev_mode {
+            startup::upgrade_autostart_if_needed();
+        }
 
         let force_win10 = std::env::args().any(|a| a.eq_ignore_ascii_case("--win10"))
             || std::env::var("MEDIAPEEK_WIN10")
@@ -85,7 +106,7 @@ fn main() {
                 .unwrap_or(false);
 
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let _ = ui::run_app(force_win10, start_minimized);
+        let _ = ui::run_app(force_win10, start_minimized, dev_mode);
         CoUninitialize();
 
         if let Ok(h) = mutex {
